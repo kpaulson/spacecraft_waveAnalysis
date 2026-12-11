@@ -37,6 +37,9 @@ else:
     LOCAL_CACHE_PATH = os.path.join(tmp_base, 'ezephem_cache')
 
 os.makedirs(LOCAL_CACHE_PATH, exist_ok=True)
+
+SOLO_CACHE_PATH = os.path.join(os.path.dirname(LOCAL_CACHE_PATH), 'solo_spice_cache')
+os.makedirs(SOLO_CACHE_PATH, exist_ok=True)
 # -----------------------------
 
 def get_all_kernels_http(date_list):
@@ -210,3 +213,103 @@ def get_spice_data(unix_times):
             
     spiceypy.kclear()
     return cmat, v_sc_rtn
+    
+def get_solo_kernels_http(date_list):
+    """
+    Downloads and caches operational Solar Orbiter SPICE kernels from ESA SPICE HTTP.
+    """
+    cache_path = SOLO_CACHE_PATH
+    base_url = 'https://spiftp.esac.esa.int/data/SPICE/SOLAR-ORBITER/kernels/'
+
+    dirs = {
+        'lsk': 'lsk/',
+        'sclk': 'sclk/',
+        'fk': 'fk/',
+        'pck': 'pck/',
+        'spk': 'spk/',
+        'ck': 'ck/',
+    }
+
+    kernel_paths = []
+    local_files = os.listdir(cache_path)
+
+    def get_cached_or_download(subdir, ext_pattern, specific_match=None):
+        matches = [f for f in local_files if re.search(ext_pattern, f)]
+        if specific_match:
+            matches = [f for f in matches if specific_match in f]
+        if matches:
+            return os.path.join(cache_path, sorted(matches)[-1])
+
+        print(f"      [*] SolO kernel missing locally. Scraping ESA SPICE for {ext_pattern}...")
+        url = base_url + subdir
+        try:
+            req = urllib.request.Request(url)
+            with urllib.request.urlopen(req) as response:
+                html = response.read().decode('utf-8', errors='ignore')
+
+            remote_matches = sorted(list(set(re.findall(rf'href="([^"]+{ext_pattern})"', html))))
+            if specific_match:
+                remote_matches = [f for f in remote_matches if specific_match in f]
+
+            if remote_matches:
+                filename = remote_matches[-1]
+                local_path = os.path.join(cache_path, filename)
+                print(f"      Downloading {filename}...")
+                urllib.request.urlretrieve(url + filename, local_path)
+                local_files.append(filename)
+                return local_path
+        except Exception as e:
+            print(f"      [!] Failed to download SolO kernel from {url}: {e}")
+        return None
+
+    for subdir, pat, match in [
+        (dirs['lsk'],  r'\.tls', None),
+        (dirs['sclk'], r'\.tsc', None),
+        (dirs['pck'],  r'\.tpc', None),
+        (dirs['fk'],   r'\.tf',  'solo_ANC_soc-sci-fk'),
+        (dirs['spk'],  r'\.bsp', 'de432s'),
+        (dirs['spk'],  r'\.bsp', 'solo_ANC_soc-orbit-stp'),
+    ]:
+        k = get_cached_or_download(subdir, pat, specific_match=match)
+        if k:
+            kernel_paths.append(k)
+
+    k_ck = get_cached_or_download(dirs['ck'], r'\.bc', specific_match='solo_ANC_soc-flown-att')
+    if k_ck:
+        kernel_paths.append(k_ck)
+
+    return list(set(kernel_paths))
+
+
+def get_solo_spice_data(unix_times):
+    """
+    Returns identity rotation matrices (since B0, E, and V_sw are all in SOLO_SRF)
+    and Solar Orbiter's heliocentric velocity vector directly in SOLO_SRF (km/s).
+    """
+    dt_array = [datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).replace(tzinfo=None) for ts in unix_times]
+    date_list = np.unique([datetime.datetime(i.year, i.month, i.day) for i in dt_array])
+
+    kernel_paths = get_solo_kernels_http(date_list)
+    if not kernel_paths:
+        raise ValueError("Failed to download or locate Solar Orbiter SPICE kernels.")
+
+    spiceypy.kclear()
+    for f in sorted(kernel_paths):
+        if os.path.exists(f):
+            spiceypy.furnsh(f)
+
+    et_array = np.array([spiceypy.utc2et(dt.strftime('%Y-%m-%dT%H:%M:%S.%f')) for dt in dt_array])
+
+    n_pts = len(et_array)
+    cmat = np.broadcast_to(np.eye(3), (n_pts, 3, 3)).copy()
+    v_sc_srf = np.full((n_pts, 3), np.nan)
+
+    for i, et in enumerate(et_array):
+        try:
+            state, _ = spiceypy.spkezr('SOLO', et, 'SOLO_SRF', 'NONE', 'SUN')
+            v_sc_srf[i, :] = state[3:6]
+        except spiceypy.support_types.SpiceyError:
+            v_sc_srf[i, :] = np.nan
+
+    spiceypy.kclear()
+    return cmat, v_sc_srf

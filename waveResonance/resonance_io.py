@@ -84,7 +84,10 @@ def read_2d_waveResonance_cdf(cdf_path):
     return d_out, physics_out
 
 @contextmanager
-def managed_waveResonance_cdf(output_path, v_out, source_wave_file, source_mag_file, data_type, logical_source):
+def managed_waveResonance_cdf(
+    output_path, v_out, source_wave_file, source_mag_file,
+    data_type, logical_source, mission_meta=None
+):
     """Context manager to handle boilerplate CDF creation, global attributes, and atomic writes."""
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     for stale in glob.glob(f"{output_path}.tmp*"):
@@ -95,23 +98,33 @@ def managed_waveResonance_cdf(output_path, v_out, source_wave_file, source_mag_f
     working_path = f"{output_path}.tmp.{os.getpid()}.cdf"
 
     cdf = cdflib.cdfwrite.CDF(working_path)
-    
+
+    meta = {
+        'Project': 'PSP>Parker Solar Probe',
+        'Source_name': 'PSP_FLD_SWEAP>Parker Solar Probe FIELDS and SWEAP',
+        'PI_name': 'S. Bale (UCB FIELDS), M. Stevens (CfA SWEAP)',
+        'PI_affiliation': 'UC Berkeley, Harvard-Smithsonian CfA',
+        'Instrument_type': 'Fluxgate Magnetometer, iESA and Faraday Cup',
+    }
+    if mission_meta:
+        meta.update(mission_meta)
+
     file_name_no_ext = os.path.splitext(os.path.basename(output_path))[0]
     cdf.write_globalattrs({
-        'Project':          {0: 'PSP>Parker Solar Probe'},
-        'Source_name':      {0: 'PSP_FLD_SWEAP>Parker Solar Probe FIELDS and SWEAP'},
+        'Project':          {0: meta['Project']},
+        'Source_name':      {0: meta['Source_name']},
         'Discipline':       {0: 'Space Physics>Interplanetary Studies'},
         'Data_type':        {0: data_type},
         'Descriptor':       {0: 'WAVERESONANCE>Wave Resonance and Kinematics'},
         'Data_version':     {0: f'v{v_out}'},
         'Logical_file_id':  {0: file_name_no_ext},
         'Logical_source':   {0: logical_source},
-        'PI_name':          {0: 'S. Bale (UCB FIELDS), M. Stevens (CfA SWEAP)'}, 
-        'PI_affiliation':   {0: 'UC Berkeley, Harvard-Smithsonian CfA'},  
-        'Instrument_type':  {0: 'Fluxgate Magnetometer, iESA and Faraday Cup'},
-        'TEXT':             {0: 'PSP Wave Resonance Pipeline. SPC Data: K. Paulson, SPANi: R. Livi, 15m merged: S. Badman.'},
+        'PI_name':          {0: meta['PI_name']},
+        'PI_affiliation':   {0: meta['PI_affiliation']},
+        'Instrument_type':  {0: meta['Instrument_type']},
+        'TEXT':             {0: 'Multi-Mission Wave Resonance Pipeline (Python 3).'},
         'Parents':          {0: f"WaveAnalysis: {source_wave_file} | Mag: {source_mag_file}"},
-        'Generated_by':     {0: 'PSP_WaveResonance Pipeline (Python 3)'}
+        'Generated_by':     {0: f'{logical_source} Pipeline (Python 3)'}
     })
 
     def add_var(name, data, var_type, depends, units, label, dims, extra_attrs=None):
@@ -325,7 +338,7 @@ def fetch_and_align_data(wave_file, mag_file, csv_path, start_dt, end_dt, lfr_de
     d_plasma = fetch_plasma_data(d_wave['Time'], mag_file, csv_path, start_dt, end_dt, lfr_density_file)
     return {**d_wave, **d_plasma}
         
-def write_2d_waveResonance_cdf(output_path, d_out, physics_out, v_out, source_wave_file, source_mag_file):
+def write_2d_waveResonance_cdf(output_path, d_out, physics_out, v_out, source_wave_file, source_mag_file, mission_code='PSP', mission_meta=None):
     """Writes the heavy v2.X Wave Resonance 2D spectrograms directly to CDF."""
     print(f"    -> Formatting 2D Data for CDF...")
     
@@ -339,7 +352,7 @@ def write_2d_waveResonance_cdf(output_path, d_out, physics_out, v_out, source_wa
     n_freqs = len(freqs_1d)
 
     with managed_waveResonance_cdf(output_path, v_out, source_wave_file, source_mag_file, 
-                                   'L4>Level 4 Data 2D Spectrograms', 'PSP_WaveResonance_2D') as (cdf, add_var):
+                                   'L4>Level 4 Data 2D Spectrograms', f'{mission_code}_WaveResonance_2D', mission_meta=mission_meta) as (cdf, add_var):
         
         f_min = float(np.nanmin(freqs_1d))
         f_max = float(np.nanmax(freqs_1d))
@@ -391,7 +404,7 @@ def write_2d_waveResonance_cdf(output_path, d_out, physics_out, v_out, source_wa
         add_var('masks_poynting', mask_dir_bundled, 41, ['Epoch', 'frequencies', 'index_2d'], '', 'Poynting Masks', [n_freqs, 2],
                 {'SCALETYP': 'linear', 'VALIDMIN': 0, 'VALIDMAX': 1, 'LABL_PTR_2': 'label_dir'})
 
-def write_1d_waveResonance_cdf(output_path, d_out, physics_out, v_out, source_wave_file, source_mag_file):
+def write_1d_waveResonance_cdf(output_path, d_out, physics_out, v_out, source_wave_file, source_mag_file, mission_code='PSP', mission_meta=None):
     """Writes the reduced v3.X Wave Resonance 1D data directly to CDF with Autoplot-friendly 2D LH/RH splits."""
     print(f"    -> Formatting 1D Data for CDF...")
     
@@ -401,7 +414,7 @@ def write_1d_waveResonance_cdf(output_path, d_out, physics_out, v_out, source_wa
     tt2000_epochs = cdflib.cdfepoch.compute_tt2000(dt_list)
 
     with managed_waveResonance_cdf(output_path, v_out, source_wave_file, source_mag_file, 
-                                   'L4>Level 4 Data 1D Timeseries', 'PSP_WaveResonance_1D') as (cdf, add_var):
+                                   'L4>Level 4 Data 1D Timeseries', f'{mission_code}_WaveResonance_1D', mission_meta=mission_meta) as (cdf, add_var):
         
         add_var('Epoch', tt2000_epochs, 33, ['Epoch'], 'ns', 'Time', [])
         

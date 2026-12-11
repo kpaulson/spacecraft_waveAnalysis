@@ -33,7 +33,7 @@ for path in (current_dir, waveAnalysis_root, python_root):
 
 import config
 import resonance_io
-from core_waves import kinematics, resonances, spice_manager
+from core_waves import kinematics, resonances, spice_manager, missions
 
 # Global paths from config
 DRIVE_ROOT           = config.get_drive_path()
@@ -212,6 +212,7 @@ def get_psp_leff_with_uncertainty(f_Hz, V_sc_volts, delta_B_nT, V_raw_volts=None
 def process_day(day_tuple, slot_queue, status_queue, log_queue):
     """Worker task: Processes 1 full day (all 4 chunks) and writes 2D & 1D CDF files."""
     current_date, args = day_tuple
+    mission = missions.get_mission(args.mission)
     limit_memory(8.0) # Cap worker at 8 GB RAM
     
     slot_id = slot_queue.get() # Acquire dashboard worker slot
@@ -222,9 +223,9 @@ def process_day(day_tuple, slot_queue, status_queue, log_queue):
     v_2d = f"2.{v_minor}"
     v_3d = f"3.{v_minor}"
     
-    ANALYSIS_IN_ROOT     = f'{DRIVE_ROOT}/Research/PSP/WaveAnalysis/WaveAnalysis_Files/v{args.v_in}/'
-    ANALYSIS_OUT_ROOT_2D = f'{DRIVE_ROOT}/Research/PSP/WaveAnalysis/WaveAnalysis_Files/v{v_2d}/'
-    ANALYSIS_OUT_ROOT_1D = f'{DRIVE_ROOT}/Research/PSP/WaveAnalysis/WaveAnalysis_Files/v{v_3d}/'
+    ANALYSIS_IN_ROOT     = f'{DRIVE_ROOT}/Research/{mission.output_folder}/WaveAnalysis/WaveAnalysis_Files/v{args.v_in}/'
+    ANALYSIS_OUT_ROOT_2D = f'{DRIVE_ROOT}/Research/{mission.output_folder}/WaveAnalysis/WaveAnalysis_Files/v{v_2d}/'
+    ANALYSIS_OUT_ROOT_1D = f'{DRIVE_ROOT}/Research/{mission.output_folder}/WaveAnalysis/WaveAnalysis_Files/v{v_3d}/'
 
     def update_ui(status_text, chunk_str="-"):
         """Sends progress state to the main rendering thread."""
@@ -244,150 +245,126 @@ def process_day(day_tuple, slot_queue, status_queue, log_queue):
             
             # --- 1. DAILY OVERWRITE CHECK ---
             v_out_dir_1d = os.path.join(ANALYSIS_OUT_ROOT_1D, y, m)
-            out_file_1d = os.path.join(v_out_dir_1d, f"PSP_WaveResonance_1D_{y}-{m}-{d}_v{v_3d}.cdf")
-            
+            out_file_1d = os.path.join(v_out_dir_1d, f"{mission.code}_WaveResonance_1D_{y}-{m}-{d}_v{v_3d}.cdf")
+     
             if not args.overwrite and os.path.exists(out_file_1d):
                 if args.verbose:
                     print(f"[*] Skipping Day: {date_str} (1D File Exists)")
                 update_ui("Skipped (1D Exists)", "-")
                 return True
-                
+     
             if args.verbose:
-                print(f"[=========== Processing Day: {date_str} ===========]")
-            
+                print(f"[=========== Processing Day ({mission.code}): {date_str} ===========]")
+     
             daily_d_out = {'Time': [], 'B0': [], 'V_sw': [], 'N_p': [], 'N_alpha': [], 'Density_Flag': []}
             daily_physics_out = {'V_A': [], 'int_LH': [], 'int_RH': [], 'int_Sn_pos': [], 'int_Sn_neg': []}
-            
+     
             avg_keys = [f'avg_{var}_{prefix}' for prefix in ['LH', 'RH'] for var in [
                 'k_parallel', 'k_perp', 'V_ph', 'f_plasma', 'E_res_p', 'E_res_alpha', 
                 'E_res_landau_p', 'E_res_anom_p', 'E_res_anom_alpha']]
             for k in avg_keys:
                 daily_physics_out[k] = []
-                
+     
             chunks_processed = 0
-
-            for hr in [0, 6, 12, 18]:
+     
+            hours_list = list(range(0, 24, mission.chunk_hours))
+            for hr in hours_list:
                 start_dt = current_date.replace(hour=hr, minute=0)
-                end_dt   = start_dt + timedelta(hours=6)
+                end_dt   = start_dt + timedelta(hours=mission.chunk_hours)
                 hr_str   = start_dt.strftime('%H')
                 chunk_str = f"{hr_str}:00"
-
+     
                 v_out_dir_2d = os.path.join(ANALYSIS_OUT_ROOT_2D, y, m)
-                out_file_2d = os.path.join(v_out_dir_2d, f"PSP_WaveResonance_2D_{y}-{m}-{d}_{hr_str}00_v{v_2d}.cdf")
-
+                out_file_2d = os.path.join(v_out_dir_2d, f"{mission.code}_WaveResonance_2D_{y}-{m}-{d}_{hr_str}00_v{v_2d}.cdf")
+     
                 update_ui("Resolving Files", chunk_str)
-                
-                wave_file = os.path.join(ANALYSIS_IN_ROOT, y, m, f"PSP_WaveAnalysis_{y}-{m}-{d}_{hr_str}00_v{args.v_in}.cdf")
-                
-                # --- 1. RESOLVE PLASMA SOURCE PATHS EARLY ---
-                mag_file_pattern = os.path.join(MAG_4SA_ROOT, y, m, f"psp_fld_l2_mag_SC_4_Sa_per_Cyc_{y}{m}{d}_v*.cdf")
-                matching_mag_files = sorted(glob.glob(mag_file_pattern))
-                mag_file = matching_mag_files[-1] if matching_mag_files else None
-                
-                enc_num = get_encounter_from_date(start_dt)
-                csv_path = os.path.join(CSV_ROOT, f"E{enc_num:02d}.csv") if enc_num is not None else None
-
-                # --- 2D BYPASS MODE: Fast-track 1D generation from existing 2D CDFs ---
-                if args.from_2d:
-                    if not os.path.exists(out_file_2d):
-                        if args.verbose: print(f"  [!] Skipping {chunk_str}: 2D file not found ({out_file_2d})")
-                        continue
-
+                wave_file = os.path.join(ANALYSIS_IN_ROOT, y, m, f"{mission.code}_WaveAnalysis_{y}-{m}-{d}_{hr_str}00_v{args.v_in}.cdf")
+                if not os.path.exists(wave_file):
+                    continue
+     
+                if mission.code == 'PSP':
+                    mag_file_pattern = os.path.join(MAG_4SA_ROOT, y, m, f"psp_fld_l2_mag_SC_4_Sa_per_Cyc_{y}{m}{d}_v*.cdf")
+                    matching_mag_files = sorted(glob.glob(mag_file_pattern))
+                    mag_file = matching_mag_files[-1] if matching_mag_files else None
+     
+                    enc_num = get_encounter_from_date(start_dt)
+                    csv_path = os.path.join(CSV_ROOT, f"E{enc_num:02d}.csv") if enc_num is not None else None
                     if not mag_file or enc_num is None or not csv_path or not os.path.exists(csv_path):
-                        if args.verbose: print(f"  [!] Skipping {chunk_str}: Required mag/CSV plasma source missing")
                         continue
-
-                    update_ui("Extracting 2D CDF", chunk_str)
-                    d_out, physics_out_2d = resonance_io.read_2d_waveResonance_cdf(out_file_2d)
-                    
-                    # Fetch background plasma data onto the 2D Epoch time grid
+     
+                    if args.from_2d:
+                        if not os.path.exists(out_file_2d):
+                            continue
+                        update_ui("Extracting 2D CDF", chunk_str)
+                        d_out, physics_out_2d = resonance_io.read_2d_waveResonance_cdf(out_file_2d)
+                        update_ui("Fetching Plasma Data", chunk_str)
+                        d_out.update(resonance_io.fetch_plasma_data(
+                            d_out['Time'], mag_file, csv_path, start_dt, end_dt, LFR_DENSITY_FILE
+                        ))
+                    else:
+                        update_ui("Fetching Data", chunk_str)
+                        d_out = resonance_io.fetch_and_align_data(
+                            wave_file, mag_file, csv_path, start_dt, end_dt, LFR_DENSITY_FILE
+                        )
+                        cmat, V_sc_RTN = spice_manager.get_spice_data(d_out['Time'])
+     
+                elif mission.code == 'SOLO':
+                    from scipy.interpolate import interp1d
+                    mag_file, _ = mission.fetch_or_find_files(start_dt)
+                    if not mag_file:
+                        continue
+     
+                    if args.from_2d:
+                        if not os.path.exists(out_file_2d):
+                            continue
+                        update_ui("Extracting 2D CDF", chunk_str)
+                        d_out, physics_out_2d = resonance_io.read_2d_waveResonance_cdf(out_file_2d)
+                    else:
+                        update_ui("Fetching Data", chunk_str)
+                        d_out = resonance_io.fetch_wave_data(wave_file)
+     
                     update_ui("Fetching Plasma Data", chunk_str)
-                    d_plasma = resonance_io.fetch_plasma_data(
-                        d_out['Time'], mag_file, csv_path, start_dt, end_dt, LFR_DENSITY_FILE
-                    )
-                    d_out.update(d_plasma)
-                        
-                    # Calculate unmasked V_A continuously across the whole time grid
+                    t_b, b_raw = mission.load_mag(mag_file)
+                    b_raw[np.abs(b_raw) > 1e5] = np.nan
+                    d_out['B0'] = interp1d(t_b, b_raw, axis=0, bounds_error=False, fill_value=np.nan)(d_out['Time'])
+                    d_out.update(mission.fetch_plasma_moments(d_out['Time'], start_dt, end_dt))
+                    if not args.from_2d:
+                        cmat, V_sc_RTN = spice_manager.get_solo_spice_data(d_out['Time'])
+     
+                # --- FAST-TRACK 1D IF --from_2d ---
+                if args.from_2d:
                     B0_mag = np.linalg.norm(d_out['B0'], axis=-1)
                     V_A = kinematics.calculate_alfven_velocity(B0_mag, d_out['N_p'], d_out['N_alpha'])
-                    
-                    # Compute 1D power-weighted averages from extracted 2D data
                     avgs_1d = {}
                     for prefix, mask in [('LH', physics_out_2d['mask_LH']), ('RH', physics_out_2d['mask_RH'])]:
                         power_weights = d_out.get('Power_B', np.ones_like(physics_out_2d['V_ph']))
-                        avgs_1d[f'avg_k_parallel_{prefix}']     = get_masked_weighted_avg(physics_out_2d['k_parallel'], mask, power_weights)
-                        avgs_1d[f'avg_k_perp_{prefix}']         = get_masked_weighted_avg(physics_out_2d['k_perp'], mask, power_weights)
-                        avgs_1d[f'avg_V_ph_{prefix}']           = get_masked_weighted_avg(physics_out_2d['V_ph'], mask, power_weights)
-                        avgs_1d[f'avg_f_plasma_{prefix}']       = get_masked_weighted_avg(physics_out_2d['f_plasma'], mask, power_weights)
-                        avgs_1d[f'avg_E_res_p_{prefix}']        = get_masked_weighted_avg(physics_out_2d['E_res_p'], mask, power_weights)
-                        avgs_1d[f'avg_E_res_alpha_{prefix}']    = get_masked_weighted_avg(physics_out_2d['E_res_alpha'], mask, power_weights)
-                        avgs_1d[f'avg_E_res_landau_p_{prefix}'] = get_masked_weighted_avg(physics_out_2d['E_res_landau_p'], mask, power_weights)
-                        avgs_1d[f'avg_E_res_anom_p_{prefix}']   = get_masked_weighted_avg(physics_out_2d['E_res_anom_p'], mask, power_weights)
-                        avgs_1d[f'avg_E_res_anom_alpha_{prefix}']= get_masked_weighted_avg(physics_out_2d['E_res_anom_alpha'], mask, power_weights)
-
-                    # Accumulate into daily 1D arrays
+                        avgs_1d[f'avg_k_parallel_{prefix}']      = get_masked_weighted_avg(physics_out_2d['k_parallel'], mask, power_weights)
+                        avgs_1d[f'avg_k_perp_{prefix}']          = get_masked_weighted_avg(physics_out_2d['k_perp'], mask, power_weights)
+                        avgs_1d[f'avg_V_ph_{prefix}']            = get_masked_weighted_avg(physics_out_2d['V_ph'], mask, power_weights)
+                        avgs_1d[f'avg_f_plasma_{prefix}']        = get_masked_weighted_avg(physics_out_2d['f_plasma'], mask, power_weights)
+                        avgs_1d[f'avg_E_res_p_{prefix}']         = get_masked_weighted_avg(physics_out_2d['E_res_p'], mask, power_weights)
+                        avgs_1d[f'avg_E_res_alpha_{prefix}']     = get_masked_weighted_avg(physics_out_2d['E_res_alpha'], mask, power_weights)
+                        avgs_1d[f'avg_E_res_landau_p_{prefix}']  = get_masked_weighted_avg(physics_out_2d['E_res_landau_p'], mask, power_weights)
+                        avgs_1d[f'avg_E_res_anom_p_{prefix}']    = get_masked_weighted_avg(physics_out_2d['E_res_anom_p'], mask, power_weights)
+                        avgs_1d[f'avg_E_res_anom_alpha_{prefix}'] = get_masked_weighted_avg(physics_out_2d['E_res_anom_alpha'], mask, power_weights)
+     
                     daily_d_out['Time'].append(d_out['Time'])
                     daily_d_out['B0'].append(d_out['B0'])
                     daily_d_out['V_sw'].append(d_out['V_sw'])
                     daily_d_out['N_p'].append(d_out['N_p'])
                     daily_d_out['N_alpha'].append(d_out['N_alpha'])
                     daily_d_out['Density_Flag'].append(d_out['Density_Flag'])
-                    
-                    daily_physics_out['V_A'].append(V_A)  # Continuous, unmasked V_A
+                    daily_physics_out['V_A'].append(V_A)
                     daily_physics_out['int_LH'].append(d_out.get('int_LH', np.full(len(d_out['Time']), np.nan)))
                     daily_physics_out['int_RH'].append(d_out.get('int_RH', np.full(len(d_out['Time']), np.nan)))
                     daily_physics_out['int_Sn_pos'].append(d_out.get('int_Sn_pos', np.full(len(d_out['Time']), np.nan)))
                     daily_physics_out['int_Sn_neg'].append(d_out.get('int_Sn_neg', np.full(len(d_out['Time']), np.nan)))
-                    
                     for k in avg_keys:
                         daily_physics_out[k].append(avgs_1d[k])
-                    
                     chunks_processed += 1
                     continue
                 
-                #mag_file_pattern = os.path.join(MAG_4SA_ROOT, y, m, f"psp_fld_l2_mag_SC_4_Sa_per_Cyc_{y}{m}{d}_v*.cdf")
-                #matching_mag_files = sorted(glob.glob(mag_file_pattern))
                 
-                #if not matching_mag_files:
-                #    if args.verbose: print(f"  [!] Skipping {chunk_str}: Mag file missing")
-                #    continue
-                    
-                #mag_file = matching_mag_files[-1] 
-                
-                enc_num = get_encounter_from_date(start_dt)
-                if enc_num is None:
-                    continue
-                    
-                csv_path = os.path.join(CSV_ROOT, f"E{enc_num:02d}.csv")
-                if not os.path.exists(csv_path) or not os.path.exists(wave_file):
-                    continue
-
-                v_out_dir_2d = os.path.join(ANALYSIS_OUT_ROOT_2D, y, m)
-                out_file_2d = os.path.join(v_out_dir_2d, f"PSP_WaveResonance_2D_{y}-{m}-{d}_{hr_str}00_v{v_2d}.cdf")
-
-                if not mag_file:
-                    if args.verbose:
-                        print(f"  [!] Skipping {chunk_str}: Mag 4Sa file missing")
-                    continue
-
-                csv_path = os.path.join(CSV_ROOT, f"E{enc_num:02d}.csv")
-                if not os.path.exists(csv_path) or not os.path.exists(wave_file):
-                    continue
-
-                # 1. Fetch CDF/CSV Data
-                update_ui("Fetching Data", chunk_str)
-                d_out = resonance_io.fetch_and_align_data(
-                    wave_file, mag_file, csv_path, start_dt, end_dt, LFR_DENSITY_FILE
-                )
-                
-                # REMOVED - was filtering data based on efield availability
-                #power_e_clean = np.where(d_out['Power_E'] > 0, d_out['Power_E'], np.nan)
-                #if np.all(np.isnan(power_e_clean)):
-                #    if args.verbose: print(f"  [!] Skipping {chunk_str}: Power_E is 100% invalid")
-                #    continue
-                
-                # 2. Fetch SPICE Data
-                cmat, V_sc_RTN = spice_manager.get_spice_data(d_out['Time'])
                 
                 # 3. Process Wave Vector and Doppler Corrections
                 update_ui("Physics & Resonances", chunk_str)
@@ -457,7 +434,7 @@ def process_day(day_tuple, slot_queue, status_queue, log_queue):
                         'mask_Sn_pos': mask_Sn_pos.astype(np.int8), 'mask_Sn_neg': mask_Sn_neg.astype(np.int8),
                         'L_eff_dynamic': L_eff_dynamic
                     }
-                    resonance_io.write_2d_waveResonance_cdf(out_file_2d, d_out, physics_out_2d, v_2d, os.path.basename(wave_file), os.path.basename(mag_file))
+                    resonance_io.write_2d_waveResonance_cdf(out_file_2d, d_out, physics_out_2d, v_2d, os.path.basename(wave_file), os.path.basename(mag_file), mission_code=mission.code, mission_meta=mission.cdf_meta)
                 
                 # 9. Accumulate 1D data into Daily Lists
                 daily_d_out['Time'].append(d_out['Time'])
@@ -487,7 +464,7 @@ def process_day(day_tuple, slot_queue, status_queue, log_queue):
                 merged_d_out = {k: np.concatenate(v, axis=0) for k, v in daily_d_out.items()}
                 merged_physics_out = {k: np.concatenate(v, axis=0) for k, v in daily_physics_out.items()}
                 
-                resonance_io.write_1d_waveResonance_cdf(out_file_1d, merged_d_out, merged_physics_out, v_3d, "Multiple (Daily Merged)", "Multiple (Daily Merged)")
+                resonance_io.write_1d_waveResonance_cdf(out_file_1d, merged_d_out, merged_physics_out, v_3d, "Multiple (Daily Merged)", "Multiple (Daily Merged)", mission_code=mission.code, mission_meta=mission.cdf_meta)
                 update_ui("Complete", "Done")
             else:
                 update_ui("No Valid Data", "Done")
@@ -624,7 +601,10 @@ def main():
             date_str = day_dt.strftime('%Y-%m-%d')
             progress.update(spice_task, description=f"Syncing SPICE: {date_str}")
             try:
-                spice_manager.get_spice_data(np.array([day_dt.timestamp()]))
+                if args.mission.lower() == 'solo':
+                    spice_manager.get_solo_spice_data(np.array([day_dt.timestamp()]))
+                else:
+                    spice_manager.get_spice_data(np.array([day_dt.timestamp()]))
             except Exception as e:
                 failed_spice_dates.append((date_str, str(e)))
                 progress.console.print(f"[bold red][!] SPICE pre-fetch failed for {date_str}: {e}[/bold red]")
@@ -800,6 +780,7 @@ def setup():
     parser.add_argument('--date', type=str, default=None, help="Format: 'YYYY-MM-DD through YYYY-MM-DD'")
     parser.add_argument('--batch_file', type=str, default=None, help="File of YYYY-MM-DD dates or ranges to process in one batch")
     parser.add_argument('-v_in', type=str, default="1.4", help="Input WaveAnalysis version")
+    parser.add_argument('--mission', type=str, default='psp', choices=['psp', 'solo'], help="Spacecraft mission (psp, solo)")
     parser.add_argument('--workers', type=int, default=2, help="Number of days to process concurrently")
     parser.add_argument("-v", "--verbose", action="store_true", help="Print detailed step-by-step progress.")
     parser.add_argument('--overwrite', '-o', action='store_true', help="Overwrite existing CDF files")

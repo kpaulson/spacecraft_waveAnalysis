@@ -330,57 +330,21 @@ def process_chunk(chunk_tuple, slot_queue, status_queue, log_queue):
     try:
         update_ui("Initializing")
         
-        # --- 0. OVERWRITE SAFEGUARD ---
-        out_dir = os.path.join(config.get_drive_path(), 'Research/PSP/WaveAnalysis/WaveAnalysis_Files', f"v{params['v_out']}", y, m)
-        out_file = os.path.join(out_dir, f"PSP_WaveAnalysis_{y}-{m}-{d}_{hr_str}00_v{params['v_out']}.cdf")
-        
-        if not params['overwrite'] and os.path.exists(out_file):
-            if params['verbose']:
-                safe_print(f"    [*] File already exists. Skipping (overwrite=F): {os.path.basename(out_file)}")
-            update_ui("Skipped (Exists)")
-            return True
-        
-        # --- 1. LOCAL CACHE FILE DISCOVERY & FALLBACK DOWNLOAD ---
-        update_ui("Resolving Files")
-        mag_dir = os.path.join(MAG_SC_ROOT, y, m)
-        ef_dir  = os.path.join(EFIELD_ROOT, y, m)
-        
-        mag_pattern = os.path.join(mag_dir, f"psp_fld_l2_mag_SC_{y}{m}{d}{hr_str}_v*.cdf")
-        ef_pattern  = os.path.join(ef_dir, f"psp_fld_l2_dfb_wf_dvdc_{y}{m}{d}{hr_str}_v*.cdf")
-            
-        mag_file = get_latest_file(mag_pattern)
-        ef_file  = get_latest_file(ef_pattern)
+        mission = missions.get_mission(params['mission'])
 
-        auth = params.get('auth_credentials')
-
-        if not mag_file:
-            update_ui("Downloading Mag High-Res")
-            reg = rf"psp_fld_l2_mag_SC_{y}{m}{d}{hr_str}_v\d+\.cdf"
-            mag_file = fetch_missing_cdf("fields/l2/mag_SC", y, m, reg, mag_dir, auth=auth)
-
-        if not ef_file:
-            update_ui("Downloading E-Field")
-            reg = rf"psp_fld_l2_dfb_wf_dvdc_{y}{m}{d}{hr_str}_v\d+\.cdf"
-            ef_file = fetch_missing_cdf("fields/l2/dfb_wf_dvdc", y, m, reg, ef_dir, auth=auth)
+        # 0. Output Paths
+        out_dir = os.path.join(
+            config.get_drive_path(),
+            f"Research/{mission.output_folder}/WaveAnalysis/WaveAnalysis_Files",
+            f"v{params['v_out']}", y, m
+        )
+        out_file = os.path.join(out_dir, f"{mission.code}_WaveAnalysis_{y}-{m}-{d}_{hr_str}00_v{params['v_out']}.cdf")
         
-        if params['verbose']:
-            if mag_file: safe_print(f"    [+] RESOLVED High-Res Mag File: {mag_file}")
-            else: safe_print(f"    [!] FAILED to find Mag High-Res file matching: {os.path.basename(mag_pattern)}")
-
-            if ef_file: safe_print(f"    [+] RESOLVED E-Field File  : {ef_file}")
-            else: safe_print(f"    [-] E-Field file optional/not found matching: {os.path.basename(ef_pattern)}")
+        # 1. File Discovery
+        mag_file, ef_file = mission.fetch_or_find_files(start_dt, auth=params.get('auth_credentials'))
         
-        if not mag_file:
-            if params['verbose']:
-                safe_print(f"    [!] Missing critical B-field data for {start_dt}. Skipping.\n")
-            update_ui("Skipped (Missing B)")
-            return False
-            
-        # --- 2. LOAD & CLEAN HIGH-RES TELEMETRY ---
-        update_ui("Loading Cache Data")
-        with data_loader.smart_cdf(mag_file) as cdf_b:
-            B_raw = cdf_b.varget('psp_fld_l2_mag_SC')
-            t_B_unix = cdflib.cdfepoch.unixtime(cdf_b.varget('epoch_mag_SC'))
+        # 2. Load & Clean Telemetry
+        t_B_unix, B_raw = mission.load_mag(mag_file)
             
         if t_B_unix is not None:
             t_B_unix = np.atleast_1d(t_B_unix)
@@ -816,6 +780,8 @@ def setup():
     
     parser.add_argument('--date', type=str, default=None, help="Format: 'YYYY-MM-DD through YYYY-MM-DD'")
     parser.add_argument('-v_out', type=str, default="1.4", help="Data tracking minor release version")
+    
+    parser.add_argument('--mission', type=str, default='psp', choices=['psp', 'solo'], help="Spacecraft mission (psp, solo)")
     
     parser.add_argument('--minFrequency', type=float, default=0.1)
     parser.add_argument('--maxFrequency', type=float, default=64.0)

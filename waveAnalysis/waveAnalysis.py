@@ -1,0 +1,834 @@
+import argparse
+import os
+
+# MUST BE SET BEFORE IMPORTING NUMPY/SCIPY
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
+os.environ["NUMEXPR_NUM_THREADS"] = "1"
+
+import glob
+import sys
+import base64
+import gc
+import subprocess
+import time
+import json
+import numpy as np
+import pandas as pd
+import cdflib
+import signal
+import queue
+import concurrent.futures
+from collections import deque
+from scipy.ndimage import gaussian_filter1d
+from scipy.interpolate import interp1d
+from datetime import datetime, timedelta, timezone
+try:
+    import resource
+except ImportError:
+    resource = None  # Windows fallback
+from multiprocessing import Manager
+from rich.live import Live
+from rich.table import Table
+from rich.panel import Panel
+
+# --- Path Setup ---
+current_dir = os.path.dirname(os.path.abspath(__file__))
+waveAnalysis_root = os.path.dirname(current_dir)
+python_root = os.path.dirname(waveAnalysis_root)
+    
+# Ensure both current directory and root project directory are in sys.path
+for path in (current_dir, waveAnalysis_root, python_root):
+    if path not in sys.path:
+        sys.path.insert(0, path)
+
+import config
+from core_waves import data_loader, field_aligner, dsp, polarization_means, poynting, missions
+import analysis_io
+import re
+import urllib.request
+
+# --- 1. DEFINE INGESTION ROOTS EXPLICITLY ---
+DRIVE_ROOT = config.get_drive_path()
+
+SPP_CACHE_ROOT = os.path.join(
+    DRIVE_ROOT, 
+    'Research/Data/AutoplotCache/http/research.ssl.berkeley.edu/data/spp/data/sci'
+)
+
+REMOTE_BASE_URL = "https://research.ssl.berkeley.edu/data/spp/data/sci/"
+
+MAG_SC_ROOT   = os.path.join(SPP_CACHE_ROOT, 'fields/l2/mag_SC')
+EFIELD_ROOT   = os.path.join(SPP_CACHE_ROOT, 'fields/l2/dfb_wf_dvdc')
+
+def limit_memory(max_gb):
+    """Sets a hard limit on the RAM this specific Python process can use (Unix only)."""
+    if resource is None:
+        return  # Memory limits not enforced natively on Windows
+    max_bytes = int(max_gb * 1024 * 1024 * 1024)
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    resource.setrlimit(resource.RLIMIT_AS, (max_bytes, hard))
+    
+def set_terminal_tab_title(title_text):
+    """
+    Sets the terminal tab/window title natively across OSs without 
+    corrupting Rich stdout/Live rendering buffers.
+    """
+    try:
+        if os.name == 'nt':
+            # Windows: Native Win32 API call (bypasses stdout entirely)
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleTitleW(title_text)
+        else:
+            # Unix/Linux: Write directly to /dev/tty so Rich stdout redirection ignores it
+            with open('/dev/tty', 'w') as tty:
+                tty.write(f"\033]0;{title_text}\007")
+                tty.flush()
+    except Exception:
+        pass
+        
+def load_auth_credentials(auth_path=None):
+    """
+    Loads PSP FIELDS HTTP Basic Auth credentials.
+    Searches ~/MyDrive/.auth, ~/.auth, and DRIVE_ROOT/.auth.
+    """
+    if auth_path is None:
+        possible_paths = [
+            os.path.expanduser('~/MyDrive/.auth'),
+            os.path.expanduser('~/.auth'),
+            os.path.join(DRIVE_ROOT, '.auth')
+        ]
+        for p in possible_paths:
+            if os.path.exists(p):
+                auth_path = p
+                break
+
+    if not auth_path or not os.path.exists(auth_path):
+        return None
+
+    creds = {}
+    try:
+        with open(auth_path, 'r') as f:
+            for line in f:
+                line = line.strip()
+                if line and '=' in line and not line.startswith('#'):
+                    k, v = line.split('=', 1)
+                    creds[k.strip()] = v.strip()
+
+        user = creds.get('psp_flds_username')
+        passwd = creds.get('psp_flds_password')
+
+        return (user, passwd) if user and passwd else None
+    except Exception:
+        return None
+
+def get_latest_file(pattern):
+    files = sorted(glob.glob(pattern))
+    return files[-1] if files else None
+    
+def fetch_missing_cdf(rel_subpath, y, m, file_pattern_regex, target_dir, auth=None):
+    """
+    Scrapes remote SSL directory for matching files and streams the latest version
+    directly into the local AutoplotCache structure.
+    """
+    remote_dir_url = f"{REMOTE_BASE_URL}{rel_subpath}/{y}/{m}/"
+    os.makedirs(target_dir, exist_ok=True)
+
+    try:
+        headers = {}
+        if auth:
+            user, passwd = auth
+            b64_creds = base64.b64encode(f"{user}:{passwd}".encode()).decode()
+            headers["Authorization"] = f"Basic {b64_creds}"
+
+        req = urllib.request.Request(remote_dir_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=12) as response:
+            html = response.read().decode('utf-8')
+
+        matches = sorted(list(set(re.findall(file_pattern_regex, html))))
+        if not matches:
+            return None
+
+        latest_filename = matches[-1]
+        remote_file_url = f"{remote_dir_url}{latest_filename}"
+        local_filepath = os.path.join(target_dir, latest_filename)
+
+        dl_req = urllib.request.Request(remote_file_url, headers=headers)
+        with urllib.request.urlopen(dl_req, timeout=60) as resp, open(local_filepath, 'wb') as out_f:
+            out_f.write(resp.read())
+
+        return local_filepath
+
+    except Exception:
+        return None
+
+def print_boxed_params(args):
+    """Prints a clear, clean parameter checklist on pipeline startup."""
+    title = "INPUT PARAMETERS (v1.4 Pipeline)"
+    params = vars(args)
+    items = sorted(params.items())
+    kw = max([len(str(k)) for k in params.keys()]) + 2
+    vw = max([len(str(v)) for v in params.values()]) + 2
+    if (kw + vw + 1) < (len(title) + 2): vw = (len(title) + 2) - kw - 1
+    iw = kw + vw + 1
+    sep = "+" + "-" * kw + "+" + "-" * vw + "+"
+    print("+" + "-" * iw + "+")
+    print("| " + title.center(iw - 2) + " |")
+    print(sep)
+    for k, v in items:
+        print("| %-*s| %-*s|" % (kw - 1, str(k), vw - 1, str(v)))
+    print(sep)
+    
+def make_dashboard(worker_states, completed, total):
+    """Renders a dynamic live multi-row UI panel for Wave Analysis."""
+    table = Table(expand=True)
+    table.add_column("Worker", justify="center", style="cyan bold", no_wrap=True)
+    table.add_column("Date", justify="center", style="green")
+    table.add_column("Chunk", justify="center", style="yellow")
+    table.add_column("Status", justify="left", style="white")
+    table.add_column("Peak RAM", justify="right", style="blue")
+
+    for slot_id in sorted(worker_states.keys()):
+        state = worker_states[slot_id]
+        table.add_row(
+            f"Worker {slot_id + 1}",
+            state.get('date', 'Idle'),
+            state.get('chunk', '-'),
+            state.get('status', 'Idle'),
+            state.get('ram', '-')
+        )
+        
+    pct = (completed / total * 100) if total > 0 else 0.0
+    title_str = f"Parker Solar Probe Wave Analysis | Progress: {completed}/{total} Chunks ({pct:.1f}%)"
+    return Panel(table, title=title_str, border_style="bold blue")
+    
+def parse_date_range(date_arg, chunk_hours=6):
+    """
+    Parses date ranges or single chunk start timestamps using mission chunk_hours
+    (6h for PSP, 24h for SolO/daily missions):
+      - Single ISO Chunk: '2021-11-16T00:00' (Auto-expands 6 hours)
+      - Day Range       : '2019-02-20 through 2019-02-25'
+      - Explicit Window : '2019-02-20 12:00 through 2019-02-20 18:00'
+    """
+    date_arg = date_arg.strip()
+
+    # Handle single timestamp entries from batch files (e.g., '2021-11-16T00:00' or '2025-12-31')
+    if ' through ' not in date_arg:
+        for fmt in ('%Y-%m-%dT%H:%M', '%Y-%m-%d %H:%M', '%Y-%m-%d'):
+            try:
+                dt = datetime.strptime(date_arg, fmt)
+                if dt.hour % chunk_hours != 0 or dt.minute != 0:
+                    raise ValueError(f"Timestamp '{date_arg}' must align to {chunk_hours}-hour boundaries.")
+                return dt, dt + timedelta(hours=chunk_hours)
+            except ValueError as e:
+                if "must align" in str(e):
+                    raise e
+                pass
+        raise ValueError(f"Unrecognized timestamp format: '{date_arg}'.")
+
+    # Handle 'through' range strings
+    parts = date_arg.split(' through ')
+    start_str, end_str = parts[0].strip(), parts[1].strip()
+
+    def parse_endpoint(s, is_end_day=False):
+        for fmt in ('%Y-%m-%d %H:%M', '%Y-%m-%dT%H:%M'):
+            try:
+                dt = datetime.strptime(s, fmt)
+                if dt.hour % chunk_hours != 0 or dt.minute != 0:
+                    raise ValueError(f"Timestamp '{s}' must align to {chunk_hours}-hour boundaries.")
+                return dt, True
+            except ValueError as e:
+                if "must align" in str(e):
+                    raise e
+                pass
+
+        try:
+            dt = datetime.strptime(s, '%Y-%m-%d')
+            if is_end_day:
+                return dt + timedelta(days=1), False
+            return dt, False
+        except ValueError:
+            raise ValueError(f"Unrecognized format: '{s}'. Use 'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM'.")
+
+    start_dt, start_has_time = parse_endpoint(start_str, is_end_day=False)
+    end_dt, end_has_time = parse_endpoint(end_str, is_end_day=True)
+
+    if start_has_time and end_has_time and start_dt == end_dt:
+        end_dt = start_dt + timedelta(hours=chunk_hours)
+
+    if start_dt >= end_dt:
+        raise ValueError(f"Start timestamp ({start_dt.strftime('%Y-%m-%d %H:%M')}) must be strictly before end timestamp ({end_dt.strftime('%Y-%m-%d %H:%M')}).")
+
+    return start_dt, end_dt
+    
+def patch_telemetry_gaps(data_array, max_gap_samples=10):
+    """Linearly interpolates tiny raw telemetry NaNs before FFT processing."""
+    if data_array is None:
+        return None
+    df = pd.DataFrame(data_array)
+    df = df.interpolate(method='linear', limit=max_gap_samples, axis=0)
+    return df.to_numpy()
+    
+def compute_local_background(B_raw, fs, window_sec=60.0):
+    """
+    Computes a continuous background B-field using a NaN-safe normalized 
+    Gaussian filter. Prevents brief telemetry dropouts or CDF fill values 
+    from corrupting surrounding valid data.
+    """
+    B_clean = B_raw.copy()
+    
+    # Clean CDF fill values (-1e31) and non-finite numbers to NaN
+    invalid_mask = (np.abs(B_clean) > 1e5) | (~np.isfinite(B_clean))
+    B_clean[invalid_mask] = np.nan
+    
+    sigma_samples = (window_sec * fs) / 2.0
+    if sigma_samples < 1.0:
+        sigma_samples = 1.0
+        
+    B_bg = np.zeros_like(B_clean)
+    
+    for i in range(3):
+        val = B_clean[:, i]
+        valid = np.isfinite(val).astype(float)
+        val_zeroed = np.nan_to_num(val)
+        
+        smooth_val = gaussian_filter1d(val_zeroed, sigma=sigma_samples, mode='nearest')
+        smooth_weight = gaussian_filter1d(valid, sigma=sigma_samples, mode='nearest')
+        
+        with np.errstate(divide='ignore', invalid='ignore'):
+            bg_i = smooth_val / smooth_weight
+            
+        bg_i[smooth_weight < 0.01] = np.nan
+        B_bg[:, i] = bg_i
+        
+    return B_bg
+
+def process_chunk(chunk_tuple, slot_queue, status_queue, log_queue):
+    start_dt, end_dt, params = chunk_tuple
+    
+    slot_id = slot_queue.get()
+    y, m, d = start_dt.strftime('%Y'), start_dt.strftime('%m'), start_dt.strftime('%d')
+    hr_str = start_dt.strftime('%H')
+    date_str = f"{y}-{m}-{d}"
+    chunk_str = f"{hr_str}:00"
+
+    def safe_print(msg):
+        log_queue.put(msg)
+
+    def update_ui(status_text):
+        if resource is not None:
+            peak_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            ram_str = f"{peak_kb / (1024 * 1024):.2f} GB"
+        else:
+            ram_str = "N/A (Win)"
+            
+        status_queue.put({
+            'slot_id': slot_id, 'date': date_str, 'chunk': chunk_str,
+            'status': status_text, 'ram': ram_str
+        })
+
+    try:
+        update_ui("Initializing")
+        mission = missions.get_mission(params['mission'])
+        antenna_length = params['antennaLength'] if params['antennaLength'] is not None else mission.antenna_length
+
+        # --- 0. OVERWRITE SAFEGUARD ---
+        out_dir = os.path.join(
+            config.get_drive_path(),
+            f"Research/{mission.output_folder}/WaveAnalysis/WaveAnalysis_Files",
+            f"v{params['v_out']}", y, m
+        )
+        out_file = os.path.join(out_dir, f"{mission.code}_WaveAnalysis_{y}-{m}-{d}_{hr_str}00_v{params['v_out']}.cdf")
+
+        if not params['overwrite'] and os.path.exists(out_file):
+            if params['verbose']:
+                safe_print(f"    [*] File already exists. Skipping (overwrite=F): {os.path.basename(out_file)}")
+            update_ui("Skipped (Exists)")
+            return True
+
+        # --- 1. FILE DISCOVERY ---
+        update_ui("Resolving Files")
+        mag_file, ef_file = mission.fetch_or_find_files(start_dt, auth=params.get('auth_credentials'))
+
+        if params['verbose']:
+            if mag_file: safe_print(f"    [+] RESOLVED Mag File    : {mag_file}")
+            else: safe_print(f"    [!] FAILED to find Mag file for {start_dt}")
+
+            if ef_file: safe_print(f"    [+] RESOLVED E-Field File: {ef_file}")
+            else: safe_print(f"    [-] E-Field file optional/not found for {start_dt}")
+
+        if not mag_file:
+            if params['verbose']:
+                safe_print(f"    [!] Missing critical B-field data for {start_dt}. Skipping.\n")
+            update_ui("Skipped (Missing B)")
+            return False
+
+        # --- 2. LOAD & CLEAN TELEMETRY ---
+        update_ui("Loading Cache Data")
+        t_B_unix, B_raw = mission.load_mag(mag_file)
+
+        if B_raw is None or len(t_B_unix) < params['windowWidth']:
+            if params['verbose']:
+                safe_print(f"    [!] Insufficient data points ({len(t_B_unix) if t_B_unix is not None else 0} < {params['windowWidth']}). Skipping chunk.")
+            update_ui("Skipped (Sparse Data)")
+            return False
+
+        invalid_B = (np.abs(B_raw) > 1e5) | (~np.isfinite(B_raw))
+        B_raw[invalid_B] = np.nan
+        B_raw = patch_telemetry_gaps(B_raw, max_gap_samples=10)
+
+        E_raw, t_E_unix = None, None
+        if ef_file:
+            try:
+                t_E_unix, E_raw = mission.load_efield(ef_file, antenna_length=antenna_length)
+                invalid_E = (np.abs(E_raw) > 1e5) | (~np.isfinite(E_raw))
+                E_raw[invalid_E] = np.nan
+                E_raw = patch_telemetry_gaps(E_raw, max_gap_samples=10)
+            except Exception as e:
+                safe_print(f"    [!] Failed to read E-field: {e}. Proceeding with B-field only.")
+                ef_file = "None"
+                E_raw = None
+
+        fs = 1.0 / np.nanmedian(np.diff(t_B_unix))
+
+        # --- 3. BACKGROUND FIELD & GENERALIZED E-FIELD FILTERING ---
+        update_ui("Syncing & Filtering")
+        B_bg = compute_local_background(B_raw, fs, window_sec=params['trendSeconds'])
+
+        nyquist_E = None
+        if E_raw is not None:
+            fs_E = 1.0 / np.nanmedian(np.diff(t_E_unix))
+            nyquist_B = fs / 2.0
+            nyquist_E = fs_E / 2.0
+            cutoff = min(min(nyquist_B, nyquist_E) * 0.95, params['maxFrequency'])
+
+            if params['verbose']:
+                safe_print(f"      [DEBUG] B-Nyq: {nyquist_B:.1f}Hz | E-Nyq: {nyquist_E:.1f}Hz | Filter Cutoff: {cutoff:.1f}Hz")
+
+            E_sync = np.zeros((len(t_B_unix), 3))
+            for ax in range(3):
+                if ax == mission.missing_e_axis and np.all(~np.isfinite(E_raw[:, ax])):
+                    continue
+                col_filt = data_loader.apply_butterworth(E_raw[:, ax], fs_E, cutoff_freq=cutoff)
+                E_sync[:, ax] = data_loader.sync_time_grids(t_E_unix, col_filt, t_B_unix)
+
+            # Reconstruct missing component via E · B = 0 if needed (Ez for PSP, Ex for SolO)
+            m_ax = mission.missing_e_axis
+            if m_ax is not None and np.all(E_sync[:, m_ax] == 0):
+                other_axes = [i for i in range(3) if i != m_ax]
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    E_sync[:, m_ax] = -(
+                        E_sync[:, other_axes[0]] * B_raw[:, other_axes[0]] +
+                        E_sync[:, other_axes[1]] * B_raw[:, other_axes[1]]
+                    ) / B_raw[:, m_ax]
+                E_sync[~np.isfinite(E_sync[:, m_ax]), m_ax] = np.nan
+
+            Ex_sync, Ey_sync, Ez_sync = E_sync[:, 0], E_sync[:, 1], E_sync[:, 2]
+        else:
+            Ex_sync, Ey_sync, Ez_sync = None, None, None
+
+        # --- 4. COORDINATE ALIGNMENT ---
+        update_ui("Aligning Coordinates")
+        if B_raw.ndim == 1:
+            raise ValueError("High-res B_raw is 1D. Expecting a 2D array of shape (N, 3).")
+
+        B_bg_mag = np.linalg.norm(B_bg, axis=-1)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            sin_tilt = np.abs(B_bg[:, 2] / B_bg_mag)
+            tilt_angle_deg = np.degrees(np.arcsin(sin_tilt))
+
+        Rx = np.full(len(t_B_unix), mission.ref_vector[0])
+        Ry = np.full(len(t_B_unix), mission.ref_vector[1])
+        Rz = np.full(len(t_B_unix), mission.ref_vector[2])
+
+        Bn, Bp, Bq, Nx, Ny, Nz, Px, Py, Pz, Qx, Qy, Qz = field_aligner.align_to_background(
+            B_raw[:, 0], B_raw[:, 1], B_raw[:, 2],
+            Rx, Ry, Rz,
+            Bx_bg=B_bg[:, 0], By_bg=B_bg[:, 1], Bz_bg=B_bg[:, 2]
+        )
+
+        if params['verbose']:
+            for name, vx, vy, vz in [('N', Nx, Ny, Nz), ('P', Px, Py, Pz), ('Q', Qx, Qy, Qz)]:
+                norm = np.sqrt(vx**2 + vy**2 + vz**2)
+                safe_print(f"    [DIAGNOSTIC] Norm of {name} vector: Min={np.nanmin(norm)}, Max={np.nanmax(norm)}")
+
+        if Ex_sync is not None:
+            En = (Ex_sync * Nx) + (Ey_sync * Ny) + (Ez_sync * Nz)
+            Ep = (Ex_sync * Px) + (Ey_sync * Py) + (Ez_sync * Pz)
+            Eq = (Ex_sync * Qx) + (Ey_sync * Qy) + (Ez_sync * Qz)
+        else:
+            En, Ep, Eq = None, None, None
+
+        # --- 5. SIGNAL ANALYSIS & FFTS ---
+        update_ui("Calculating FFTs")
+        t_fft_sec, freqs, Bn_fft, Bp_fft, Bq_fft, En_fft, Ep_fft, Eq_fft = dsp.process_all_ffts(
+            Bn, Bp, Bq, En, Ep, Eq,
+            fs, params['minFrequency'], params['maxFrequency'], params['windowWidth'], params['slideFactor']
+        )
+
+        t_fft_unix = t_B_unix[0] + t_fft_sec
+
+        # --- 5.1 DYNAMIC HIGH-FREQUENCY FILL MASK ---
+        dt_B = np.diff(t_B_unix)
+        dt_B = np.append(dt_B, dt_B[-1])
+        inst_nyquist_B = (0.5 / dt_B) * 1.05
+
+        nyq_interp = interp1d(t_B_unix, inst_nyquist_B, kind='nearest', bounds_error=False, fill_value='extrapolate')
+        local_nyquist_B = nyq_interp(t_fft_unix)
+
+        invalid_B_mask = freqs[None, :] > local_nyquist_B[:, None]
+
+        Bn_fft[invalid_B_mask] = np.nan
+        Bp_fft[invalid_B_mask] = np.nan
+        Bq_fft[invalid_B_mask] = np.nan
+
+        if En_fft is not None:
+            invalid_E_mask = invalid_B_mask.copy()
+            if nyquist_E is not None:
+                invalid_E_mask |= (freqs[None, :] > nyquist_E)
+
+            En_fft[invalid_E_mask] = np.nan
+            Ep_fft[invalid_E_mask] = np.nan
+            Eq_fft[invalid_E_mask] = np.nan
+
+        # --- 6. GEOMETRIC POLARIZATION ANALYSIS ---
+        update_ui("Polarization Math")
+        results = polarization_means.calculate_polarization(
+            Bn_fft, Bp_fft, Bq_fft, Nx, Ny, Nz, params['wavePowerMin'], En_fft, Ep_fft, Eq_fft
+        )
+
+        if En_fft is not None:
+            update_ui("Poynting Vectors")
+            S_mag, S_theta, S_phi, Sn, Sp, Sq, _, _, _ = poynting.Poyntingify(
+                Bn_fft, Bp_fft, Bq_fft, En_fft, Ep_fft, Eq_fft, params['poyntingMin']
+            )
+            results.update({
+                'S_mag': S_mag, 'Poynting_theta': S_theta, 'Poynting_phi': S_phi,
+                'Sn': Sn, 'Sp': Sp, 'Sq': Sq
+            })
+
+        # --- 7. FILE PACKAGING & WRITE ---
+        update_ui("Writing CDF")
+        tilt_interp = interp1d(t_B_unix, tilt_angle_deg, kind='linear', bounds_error=False, fill_value='extrapolate')
+        fft_whip_tilt = tilt_interp(t_fft_unix)
+
+        B_FA_vector = np.stack((Bn, Bp, Bq), axis=-1)
+        E_FA_vector = np.stack((En, Ep, Eq), axis=-1) if En is not None else None
+
+        if 'Sn' in results:
+            results['S_vector'] = np.stack((results['Sn'], results['Sp'], results['Sq']), axis=-1)
+
+        if 'kn' in results:
+            results['k_vector'] = np.stack((results['kn'], results['kp'], results['kq']), axis=-1)
+
+        results.update({
+            'Mag_time': t_B_unix, 'FFT_time': t_fft_unix, 'Frequencies': freqs,
+            'B_FA_vector': B_FA_vector,
+            'E_FA_vector': E_FA_vector,
+            'Antenna_Length': antenna_length,
+            'Whip_Tilt_Angle': fft_whip_tilt
+        })
+
+        os.makedirs(out_dir, exist_ok=True)
+
+        analysis_io.write_waveAnalysis_cdf(
+            out_file, results, params['v_out'], os.path.basename(mag_file), os.path.basename(str(ef_file)),
+            logy=params['logy'], verbose=params['verbose'], mission_meta=mission.cdf_meta
+        )
+
+        # --- 8. AUTOMATIC SUBPROCESS PLOTTER ---
+        if params['plotStuff'] and mission.code == 'PSP':
+            update_ui("Plotting Spectrogram")
+            plotter_script = os.path.join(waveAnalysis_root, 'psp_waveAnalysis_plotter.py')
+            start_str = start_dt.strftime('%Y-%m-%d %H:%M')
+            end_str = end_dt.strftime('%Y-%m-%d %H:%M')
+
+            cmd = [sys.executable, plotter_script, start_str, end_str, "--mode", "batch", "--v_out", params['v_out']]
+            if params['logy']: cmd.append("--logy")
+            cmd.append("--force")
+
+            try:
+                if params['verbose']:
+                    subprocess.run(cmd, check=True)
+                else:
+                    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+            except Exception as e:
+                safe_print(f"    [!] Plotter execution failed: {e}")
+
+        update_ui("Complete")
+        return True
+
+    except Exception as e:
+        update_ui(f"Failed: {e}")
+        safe_print(f"    [!] Fatal Chunk Error ({date_str} {chunk_str}): {e}")
+        return False
+
+    finally:
+        gc.collect()
+        slot_queue.put(slot_id)
+        
+def _write_live_state(state_path, payload):
+    try:
+        os.makedirs(os.path.dirname(state_path), exist_ok=True)
+        tmp = state_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp, state_path)
+    except Exception:
+        pass
+
+def _write_manual_run_log(job_name, start_dt, completed_tasks, error_msgs, aborted=False):
+    if os.environ.get("WAVE_CRON_WRAPPER") == "1":
+        return
+    import socket
+    log_dir = f"/home/kpaulson/logs/{job_name}"
+    os.makedirs(log_dir, exist_ok=True)
+    host = socket.gethostname()
+    today = datetime.now().strftime("%Y-%m-%d")
+    log_file = os.path.join(log_dir, f"{job_name}_{host}_{today}.log")
+
+    days_ok = sorted(list(set(t[0].strftime("%Y-%m-%d") for t in completed_tasks)))
+    try:
+        with open(log_file, "a", encoding="utf-8") as f:
+            f.write("======================================================================\n")
+            f.write(f"RUN INITIATED (Manual CLI): {start_dt.strftime('%a %b %d %I:%M:%S %p %Z %Y')}\n")
+            f.write(f"Processed {len(completed_tasks)} chunk(s) across {len(days_ok)} day(s)\n")
+            f.write("----------------------------------------------------------------------\n")
+            for d_str in days_ok:
+                f.write(f"[SUCCESS] Processed and synced {d_str} smoothly.\n")
+            for err in error_msgs[-50:]:
+                f.write(f"{err}\n")
+            end_label = "Wave generation batch ABORTED" if aborted else "Wave generation batch completed successfully"
+            f.write(f"{end_label} at {datetime.now().strftime('%a %b %d %I:%M:%S %p %Z %Y')}!\n")
+            f.write("======================================================================\n\n")
+    except Exception:
+        pass
+
+def _worker_init():
+    # Prevent Ctrl+C in the terminal from killing workers mid-CDF write or mid-rsync
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+def main():
+    params = setup()
+
+    if not params['date'] and not params['batch_file']:
+        print("\n[!] ERROR: Must specify either --date or --batch_file.\n")
+        sys.exit(1)
+
+    mission = missions.get_mission(params['mission'])
+    chunk_tasks = []
+
+    if params['batch_file']:
+        if not os.path.exists(params['batch_file']):
+            print(f"\n[!] ERROR: Batch file not found: '{params['batch_file']}'\n")
+            sys.exit(1)
+
+        with open(params['batch_file'], 'r') as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith('#'):
+                    try:
+                        s_dt, e_dt = parse_date_range(line, chunk_hours=mission.chunk_hours)
+                        chunk_tasks.append((s_dt, e_dt, params))
+                    except ValueError as err:
+                        print(f"[!] Warning: Skipping invalid batch file entry '{line}': {err}")
+    else:
+        try:
+            start_dt, end_dt = parse_date_range(params['date'], chunk_hours=mission.chunk_hours)
+        except ValueError as err:
+            print(f"\n[!] ERROR: {err}\n")
+            sys.exit(1)
+
+        curr = start_dt
+        while curr < end_dt:
+            chunk_end = curr + timedelta(hours=mission.chunk_hours)
+            chunk_tasks.append((curr, chunk_end, params))
+            curr = chunk_end
+
+    total_chunks = len(chunk_tasks)
+    if total_chunks == 0:
+        print("[!] No work chunks generated for given range.")
+        sys.exit(0)
+
+    completed_chunks = 0
+
+    manager = Manager()
+    slot_queue = manager.Queue()
+    status_queue = manager.Queue()
+    log_queue = manager.Queue()
+
+    for i in range(params['workers']):
+        slot_queue.put(i)
+
+    worker_states = {i: {'date': 'Idle', 'chunk': '-', 'status': 'Idle', 'ram': '-'} for i in range(params['workers'])}
+
+    state_path = "/home/kpaulson/logs/waveAnalysis/live_state.json"
+    stop_flag_path = "/home/kpaulson/logs/waveAnalysis/STOP"
+    run_start_dt = datetime.now()
+    last_state_flush = 0.0
+    succeeded_tasks = []
+    error_msgs = []
+
+    draining = False
+    force_abort = False
+    pending_tasks = deque(chunk_tasks)
+
+    def _handle_stop_signal(signum, frame):
+        nonlocal draining, force_abort
+        if not draining:
+            draining = True
+            pending_tasks.clear()
+            log_queue.put("[yellow]Drain requested: finishing active workers, skipping remaining queue...[/yellow]")
+        else:
+            force_abort = True
+
+    signal.signal(signal.SIGINT, _handle_stop_signal)
+    signal.signal(signal.SIGTERM, _handle_stop_signal)
+
+    _write_live_state(state_path, {
+        "state": "running",
+        "pid": os.getpid(),
+        "started_at": run_start_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "updated_at": run_start_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "completed": 0,
+        "total": total_chunks,
+        "unit": "chunks",
+        "error_count": 0,
+        "workers": {}
+    })
+
+    executor = concurrent.futures.ProcessPoolExecutor(max_workers=params['workers'], initializer=_worker_init)
+    futures = {}
+
+    try:
+        with Live(make_dashboard(worker_states, completed_chunks, total_chunks), refresh_per_second=4) as live:
+            while (pending_tasks or futures) and not force_abort:
+                if not draining and os.path.exists(stop_flag_path):
+                    draining = True
+                    pending_tasks.clear()
+                    log_queue.put("[yellow]STOP file detected: finishing active workers...[/yellow]")
+                    try:
+                        os.remove(stop_flag_path)
+                    except OSError:
+                        pass
+
+                while not draining and pending_tasks and len(futures) < params['workers']:
+                    task_item = pending_tasks.popleft()
+                    fut = executor.submit(process_chunk, task_item, slot_queue, status_queue, log_queue)
+                    futures[fut] = task_item
+
+                while not log_queue.empty():
+                    try:
+                        msg = log_queue.get_nowait()
+                        live.console.print(msg)
+                        if any(k in msg for k in ("[ERROR]", "[!]", "Traceback", "Exception", "Failed", "Error")):
+                            error_msgs.append(msg)
+                    except queue.Empty:
+                        break
+
+                while not status_queue.empty():
+                    try:
+                        st = status_queue.get_nowait()
+                        slot_id = st.get('slot_id')
+                        if slot_id in worker_states:
+                            worker_states[slot_id] = st
+                    except queue.Empty:
+                        break
+
+                done_futs = [f for f in list(futures.keys()) if f.done()]
+                for f in done_futs:
+                    task_info = futures.pop(f)
+                    completed_chunks += 1
+                    try:
+                        ok = f.result()
+                        if ok:
+                            succeeded_tasks.append(task_info)
+                    except Exception as exc:
+                        err_line = f"[ERROR] Task {task_info[0]}: {exc}"
+                        live.console.print(err_line)
+                        error_msgs.append(err_line)
+
+                effective_total = (completed_chunks + len(futures)) if draining else total_chunks
+                pct = (completed_chunks / effective_total * 100.0) if effective_total > 0 else 0.0
+                prefix = "[DRAINING] " if draining else ""
+                set_terminal_tab_title(f"{prefix}WaveAnalysis: {completed_chunks}/{effective_total} ({pct:.1f}%)")
+
+                now_ts = time.time()
+                if (now_ts - last_state_flush) >= 2.0:
+                    _write_live_state(state_path, {
+                        "state": "running",
+                        "pid": os.getpid(),
+                        "started_at": run_start_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "completed": completed_chunks,
+                        "total": effective_total,
+                        "unit": "chunks",
+                        "error_count": len(error_msgs),
+                        "workers": {
+                            str(k): {
+                                "date": v.get("date", "Idle"),
+                                "chunk": v.get("chunk", "-"),
+                                "status": v.get("status", "Idle"),
+                            }
+                            for k, v in worker_states.items()
+                        }
+                    })
+                    last_state_flush = now_ts
+
+                live.update(make_dashboard(worker_states, completed_chunks, effective_total))
+                time.sleep(0.1)
+    finally:
+        executor.shutdown(wait=not force_abort, cancel_futures=True)
+        final_total = (completed_chunks + len(futures)) if draining else total_chunks
+        _write_live_state(state_path, {
+            "state": "idle",
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "completed": completed_chunks,
+            "total": final_total,
+            "unit": "chunks",
+            "error_count": len(error_msgs),
+            "workers": {}
+        })
+        _write_manual_run_log("waveAnalysis", run_start_dt, succeeded_tasks, error_msgs, aborted=force_abort)
+        print("\n[+] Multiprocessing execution complete.")
+
+def setup():
+    parser = argparse.ArgumentParser(description="Multi-Mission Level 3 WaveAnalysis Pipeline (Python 3)")
+    
+    parser.add_argument('--date', type=str, default=None, help="Format: 'YYYY-MM-DD through YYYY-MM-DD'")
+    parser.add_argument('-v_out', type=str, default="1.4", help="Data tracking minor release version")
+    
+    parser.add_argument('--mission', type=str, default='psp', choices=['psp', 'solo'], help="Spacecraft mission (psp, solo)")
+    
+    parser.add_argument('--minFrequency', type=float, default=0.1)
+    parser.add_argument('--maxFrequency', type=float, default=64.0)
+    parser.add_argument('--windowWidth', type=int, default=1024)
+    parser.add_argument('--slideFactor', type=int, default=8)
+    parser.add_argument('--trendSeconds', type=int, default=60)
+    
+    parser.add_argument('--poyntingMin', type=float, default=0.0, help="Noise gate power threshold")
+    parser.add_argument('--wavePowerMin', type=float, default=0.0, help="Noise gate power threshold")
+    
+    parser.add_argument('--antennaLength', type=float, default=None, help="Override mission default antenna length (meters)")
+    
+    parser.add_argument('--no_plot', action='store_false', dest='plotStuff', help="Disable execution of matplotlib plotter child")
+    parser.add_argument('--linear', action='store_false', dest='logy', help="Forces spectrogram Y-axes onto a linear scale")
+    parser.add_argument('--removeReactionWheelTone', action='store_true', help="Filter out reaction wheel tones from spectrogram")
+    
+    parser.add_argument('--workers', type=int, default=2, help="Number of concurrent multiprocessing workers")
+    parser.add_argument('--batch_file', type=str, default=None, help="Text file containing list of chunk ranges to re-run")
+    parser.add_argument('--verbose', '-v', action='store_true', help="Enable verbose terminal output")
+    parser.add_argument('--overwrite', '-o', action='store_true', help="Overwrite existing CDF files")
+    
+    args = parser.parse_args()
+    print_boxed_params(args)
+    
+    params = vars(args)
+    params['auth_credentials'] = load_auth_credentials()
+    
+    return params
+
+if __name__ == "__main__":
+    main()
